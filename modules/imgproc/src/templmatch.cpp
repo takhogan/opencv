@@ -41,6 +41,8 @@
 
 #include "precomp.hpp"
 #include "opencl_kernels_imgproc.hpp"
+#include <cstdlib>
+#include <cstdio>
 
 ////////////////////////////////////////////////// matchTemplate //////////////////////////////////////////////////////////
 
@@ -48,6 +50,73 @@ namespace cv
 {
 
 #ifdef HAVE_OPENCL
+
+// Lightweight per-call instrumentation for the masked-matchTemplate paths.
+// Enable by setting OCV_BENCH_TEMPLMATCH=1 in the environment.
+namespace {
+inline bool templMatchBenchEnabled()
+{
+    static const bool enabled = []{
+        const char* v = std::getenv("OCV_BENCH_TEMPLMATCH");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool templMatchForceFFT()
+{
+    static const bool enabled = []{
+        const char* v = std::getenv("OCV_FORCE_FFT_MASK");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool templMatchForceNaive()
+{
+    static const bool enabled = []{
+        const char* v = std::getenv("OCV_FORCE_NAIVE_MASK");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool templMatchForceTiled()
+{
+    static const bool enabled = []{
+        const char* v = std::getenv("OCV_FORCE_TILED_MASK");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
+struct TemplMatchPhase
+{
+    const char* name;
+    int64 t0;
+    bool active;
+    explicit TemplMatchPhase(const char* n)
+        : name(n), t0(0), active(templMatchBenchEnabled())
+    {
+        if (active) t0 = getTickCount();
+    }
+    ~TemplMatchPhase()
+    {
+        if (!active) return;
+        if (ocl::useOpenCL()) {
+            try { ocl::Queue::getDefault().finish(); } catch (...) {}
+        }
+        double ms = (getTickCount() - t0) * 1000.0 / getTickFrequency();
+        std::fprintf(stderr, "[templmatch] %-44s %8.3f ms\n", name, ms);
+    }
+};
+
+inline void templMatchLog(const char* msg)
+{
+    if (templMatchBenchEnabled())
+        std::fprintf(stderr, "[templmatch] %s\n", msg);
+}
+} // anonymous namespace
 
 /////////////////////////////////////////////////// CCORR //////////////////////////////////////////////////////////////
 
@@ -538,8 +607,7 @@ static bool matchTemplate_CCOEFF_NORMED(InputArray _image, InputArray _templ, Ou
     return k.run(2, globalsize, NULL, false);
 }
 
-///////////////////////////////////////////////////////////////////////////////////////////////////////////
-
+// OpenCL entry: dispatches non-mask cv::matchTemplate to the SQDIFF/CCORR/CCOEFF implementations for `method`.
 static bool ocl_matchTemplate( InputArray _img, InputArray _templ, OutputArray _result, int method)
 {
     int cn = _img.channels();
@@ -557,6 +625,473 @@ static bool ocl_matchTemplate( InputArray _img, InputArray _templ, OutputArray _
     const Caller caller = callers[method];
 
     return caller(_img, _templ, _result);
+}
+
+// Masked TM_CCORR or TM_SQDIFF (and normed variants) using the single-pass global-memory OpenCL kernel.
+static bool matchTemplateMaskNaive_CCORR_SQDIFF(InputArray _image, InputArray _templ, InputArray _mask,
+                                                OutputArray _result, int method)
+{
+    CV_Assert(method == cv::TM_CCORR || method == cv::TM_CCORR_NORMED ||
+              method == cv::TM_SQDIFF || method == cv::TM_SQDIFF_NORMED);
+
+    int type = _image.type(), depth = CV_MAT_DEPTH(type), cn = CV_MAT_CN(type);
+    int wdepth = CV_32F, wtype = CV_MAKE_TYPE(wdepth, cn);
+    char cvt[50];
+
+    String opts = format("-D MASK_TM -D T=%s -D T1=%s -D WT=%s -D convertToWT=%s -D cn=%d",
+                         ocl::typeToStr(type), ocl::typeToStr(depth), ocl::typeToStr(wtype),
+                         ocl::convertTypeStr(depth, wdepth, cn, cvt, sizeof(cvt)), cn);
+
+    if (method == cv::TM_CCORR || method == cv::TM_CCORR_NORMED)
+        opts += " -D MASK_CCORR";
+    if (method == cv::TM_CCORR_NORMED || method == cv::TM_SQDIFF_NORMED)
+        opts += " -D MASK_NORMED";
+
+    ocl::Kernel k;
+    {
+        TemplMatchPhase _ph("    naive: ocl::Kernel build");
+        k.create("matchTemplate_Masked", ocl::imgproc::match_template_oclsrc, opts);
+    }
+    if (k.empty()) {
+        templMatchLog("    naive: kernel BUILD FAILED (empty kernel)");
+        return false;
+    }
+
+    UMat image = _image.getUMat();
+    UMat templ = _templ.getUMat();
+    UMat mask = _mask.getUMat();
+
+    _result.create(image.rows - templ.rows + 1, image.cols - templ.cols + 1, CV_32FC1);
+    UMat result = _result.getUMat();
+
+    float templ_sqsum;
+    {
+        TemplMatchPhase _ph("    naive: norm(templ*mask)");
+        templ_sqsum = (float)norm(templ.mul(mask), NORM_L2SQR);
+    }
+
+    k.args(ocl::KernelArg::ReadOnlyNoSize(image), ocl::KernelArg::ReadOnly(templ),
+           ocl::KernelArg::ReadOnlyNoSize(mask), ocl::KernelArg::WriteOnly(result), templ_sqsum);
+
+    size_t globalsize[2] = { (size_t)result.cols, (size_t)result.rows };
+    bool ok;
+    {
+        TemplMatchPhase _ph("    naive: kernel run (outer wall, incl. _ph finish)");
+        if (templMatchBenchEnabled()) {
+            try { ocl::Queue::getDefault().finish(); } catch (...) {}
+
+            int64 t_pre = getTickCount();
+            ok = k.run(2, globalsize, NULL, true);
+            int64 t_post = getTickCount();
+            double cpu_sync_ms =
+                (t_post - t_pre) * 1000.0 / getTickFrequency();
+            std::fprintf(stderr,
+                "[templmatch] %-44s %8.3f ms (CPU wall around k.run sync=true)\n",
+                "    naive: k.run sync=true", cpu_sync_ms);
+
+            int64 t_pre2 = getTickCount();
+            int64 ns = k.runProfiling(2, globalsize, NULL);
+            int64 t_post2 = getTickCount();
+            double cpu_runprof_ms =
+                (t_post2 - t_pre2) * 1000.0 / getTickFrequency();
+            if (ns < 0) {
+                templMatchLog("    naive: runProfiling failed");
+            } else {
+                std::fprintf(stderr,
+                    "[templmatch] %-44s %8.3f ms (CL_PROFILING event)\n",
+                    "    naive: runProfiling (event)", ns / 1.0e6);
+                std::fprintf(stderr,
+                    "[templmatch] %-44s %8.3f ms (CPU wall around runProfiling)\n",
+                    "    naive: runProfiling (cpu wall)", cpu_runprof_ms);
+            }
+        } else {
+            ok = k.run(2, globalsize, NULL, false);
+        }
+    }
+    if (!ok) templMatchLog("    naive: kernel run FAILED");
+    return ok;
+}
+
+// Converts 3-channel UMat to 4-channel with a zero fourth channel for wider aligned loads in OCL kernels.
+static UMat padTo4ChannelsZero(const UMat& src)
+{
+    if (src.channels() != 3) return src;
+    int depth = src.depth();
+    UMat zero_chan(src.size(), CV_MAKE_TYPE(depth, 1));
+    zero_chan.setTo(Scalar::all(0));
+    std::vector<UMat> chans;
+    split(src, chans);
+    chans.push_back(zero_chan);
+    UMat dst;
+    merge(chans, dst);
+    return dst;
+}
+
+// Same masked CCORR/SQDIFF semantics as the naive path, implemented with __local tiling and fused output stripes.
+static bool matchTemplateMaskTiled_CCORR_SQDIFF(InputArray _image, InputArray _templ, InputArray _mask,
+                                                OutputArray _result, int method)
+{
+    CV_Assert(method == cv::TM_CCORR || method == cv::TM_CCORR_NORMED ||
+              method == cv::TM_SQDIFF || method == cv::TM_SQDIFF_NORMED);
+
+    int orig_type = _image.type();
+    int depth     = CV_MAT_DEPTH(orig_type);
+    int orig_cn   = CV_MAT_CN(orig_type);
+    int wdepth    = CV_32F;
+    char cvt[50];
+
+    UMat image = _image.getUMat();
+    UMat templ = _templ.getUMat();
+    UMat mask  = _mask.getUMat();
+
+    int cn_used = orig_cn;
+    bool do_pad = false;
+    if (const char* v = std::getenv("OCV_TILED_PAD4")) do_pad = (v[0] && v[0] != '0');
+    if (orig_cn == 3 && do_pad)
+    {
+        TemplMatchPhase _ph("    tiled: pad cn=3 -> cn=4");
+        image = padTo4ChannelsZero(image);
+        templ = padTo4ChannelsZero(templ);
+        mask  = padTo4ChannelsZero(mask);
+        cn_used = 4;
+    }
+    int type_used  = CV_MAKE_TYPE(depth, cn_used);
+    int wtype_used = CV_MAKE_TYPE(wdepth, cn_used);
+
+    ocl::Device dev = ocl::Device::getDefault();
+    size_t local_mem_bytes = dev.localMemSize();
+    if (local_mem_bytes == 0) local_mem_bytes = 16 * 1024;
+    size_t usable = (size_t)((double)local_mem_bytes * 0.75);
+    int    cn_alloc      = (cn_used == 3) ? 4 : cn_used;
+    size_t elem_size_dev = (size_t)CV_ELEM_SIZE1(type_used) * (size_t)cn_alloc;
+    int max_tile_h = (int)(usable / (2 * (size_t)templ.cols * elem_size_dev));
+    if (max_tile_h < 1)
+    {
+        templMatchLog("    tiled: template too wide for local memory; cannot use tiled path");
+        return false;
+    }
+    int tile_h = std::min(max_tile_h, templ.rows);
+    if (tile_h > 8) tile_h = 8;
+
+    int K_OUTS_X = 2;
+    if (const char* v = std::getenv("OCV_TILED_K")) {
+        int kk = atoi(v);
+        if (kk == 1 || kk == 2 || kk == 4 || kk == 8) K_OUTS_X = kk;
+    }
+
+    String opts = format("-D MASK_TM_TILED -D T=%s -D T1=%s -D WT=%s -D convertToWT=%s "
+                         "-D cn=%d -D TILE_H=%d -D K_OUTS_X=%d",
+                         ocl::typeToStr(type_used), ocl::typeToStr(depth), ocl::typeToStr(wtype_used),
+                         ocl::convertTypeStr(depth, wdepth, cn_used, cvt, sizeof(cvt)),
+                         cn_used, tile_h, K_OUTS_X);
+
+    if (method == cv::TM_CCORR || method == cv::TM_CCORR_NORMED)
+        opts += " -D MASK_CCORR";
+    if (method == cv::TM_CCORR_NORMED || method == cv::TM_SQDIFF_NORMED)
+        opts += " -D MASK_NORMED";
+
+    ocl::Kernel k;
+    {
+        TemplMatchPhase _ph("    tiled: ocl::Kernel build");
+        k.create("matchTemplate_Masked_Tiled", ocl::imgproc::match_template_oclsrc, opts);
+    }
+    if (k.empty())
+    {
+        templMatchLog("    tiled: kernel BUILD FAILED");
+        return false;
+    }
+
+    _result.create(image.rows - templ.rows + 1, image.cols - templ.cols + 1, CV_32FC1);
+    UMat result = _result.getUMat();
+
+    float templ_sqsum;
+    {
+        TemplMatchPhase _ph("    tiled: norm(templ*mask)");
+        templ_sqsum = (float)norm(templ.mul(mask), NORM_L2SQR);
+    }
+
+    size_t local_chunk_bytes = (size_t)tile_h * (size_t)templ.cols * elem_size_dev;
+
+    size_t local_size[2]  = { 16, 16 };
+    size_t x_threads = ((size_t)result.cols + (size_t)K_OUTS_X - 1) / (size_t)K_OUTS_X;
+    size_t global_size[2] = {
+        (x_threads + local_size[0] - 1) / local_size[0] * local_size[0],
+        ((size_t)result.rows + local_size[1] - 1) / local_size[1] * local_size[1],
+    };
+
+    k.args(ocl::KernelArg::ReadOnlyNoSize(image),
+           ocl::KernelArg::ReadOnly(templ),
+           ocl::KernelArg::ReadOnlyNoSize(mask),
+           ocl::KernelArg::WriteOnly(result),
+           templ_sqsum,
+           ocl::KernelArg::Local(local_chunk_bytes),
+           ocl::KernelArg::Local(local_chunk_bytes));
+
+    bool ok;
+    {
+        TemplMatchPhase _ph("    tiled: kernel run (outer wall, incl. _ph finish)");
+        if (templMatchBenchEnabled())
+        {
+            try { ocl::Queue::getDefault().finish(); } catch (...) {}
+            int64 t0 = getTickCount();
+            ok = k.run_(2, global_size, local_size, true);
+            int64 t1 = getTickCount();
+            std::fprintf(stderr,
+                "[templmatch] %-44s %8.3f ms (CPU wall, k.run_ sync=true, TILE_H=%d, K=%d, cn=%d)\n",
+                "    tiled: k.run_ sync=true",
+                (t1 - t0) * 1000.0 / getTickFrequency(), tile_h, K_OUTS_X, cn_used);
+        }
+        else
+        {
+            ok = k.run_(2, global_size, local_size, false);
+        }
+    }
+    if (!ok) templMatchLog("    tiled: kernel run FAILED");
+    return ok;
+}
+
+struct OclMatchTemplateMaskData
+{
+    UMat img;
+    UMat templ;
+    UMat mask;
+    UMat result;
+    Size corrSize;
+};
+
+// Normalizes masked match inputs (depth/channels) and allocates the correlation-sized result UMat in `data`.
+static bool ocl_prepareMatchTemplateMask(InputArray _img, InputArray _templ, InputArray _mask, OutputArray _result,
+                                         OclMatchTemplateMaskData& data)
+{
+    CV_Assert(_mask.depth() == CV_8U || _mask.depth() == CV_32F);
+    CV_Assert(_mask.channels() == _templ.channels() || _mask.channels() == 1);
+    CV_Assert(_templ.size() == _mask.size());
+    CV_Assert(_img.size().height >= _templ.size().height &&
+              _img.size().width >= _templ.size().width);
+
+    data.img = _img.getUMat();
+    data.templ = _templ.getUMat();
+    data.mask = _mask.getUMat();
+
+    if (data.img.depth() == CV_8U)
+        data.img.convertTo(data.img, CV_32F);
+    if (data.templ.depth() == CV_8U)
+        data.templ.convertTo(data.templ, CV_32F);
+    if (data.mask.depth() == CV_8U)
+    {
+        UMat maskBin;
+        threshold(data.mask, maskBin, 0, 1.0, THRESH_BINARY);
+        maskBin.convertTo(data.mask, CV_32F);
+    }
+
+    data.corrSize = Size(data.img.cols - data.templ.cols + 1, data.img.rows - data.templ.rows + 1);
+    _result.create(data.corrSize, CV_32F);
+    data.result = _result.getUMat();
+
+    if (data.templ.type() != data.mask.type())
+    {
+        std::vector<UMat> maskChannels(data.templ.channels(), data.mask);
+        merge(maskChannels, data.mask);
+    }
+
+    return true;
+}
+
+// Reduces multi-channel rows to single-channel by summing values across channels for each pixel row.
+static void reduceTemplateMatchChannels(const UMat& src, UMat& dst, int rows)
+{
+    UMat reshaped = src.reshape(1, rows * src.cols);
+    UMat reduced;
+    reduce(reshaped, reduced, 1, REDUCE_SUM);
+    dst = reduced.reshape(1, rows);
+}
+
+// Implements TM_SQDIFF(_NORMED) via unmasked matchTemplate CCORR on squared terms and weighted cross terms.
+static bool ocl_matchTemplateMask_SQDIFF(const OclMatchTemplateMaskData& data, int method)
+{
+    UMat temp_result(data.corrSize, CV_32F);
+    UMat img2 = data.img.mul(data.img);
+    UMat mask2 = data.mask.mul(data.mask);
+    double templ2_mask2_sum = norm(data.templ.mul(data.mask), NORM_L2SQR);
+    matchTemplate(img2, mask2, temp_result, cv::TM_CCORR);
+    matchTemplate(data.img, data.templ.mul(mask2), data.result, cv::TM_CCORR);
+    addWeighted(data.result, -2.0, temp_result, 1.0, templ2_mask2_sum, data.result);
+
+    if (method == cv::TM_SQDIFF_NORMED)
+    {
+        UMat scaled_temp;
+        multiply(temp_result, templ2_mask2_sum, scaled_temp);
+        sqrt(scaled_temp, temp_result);
+        divide(data.result, temp_result, data.result);
+    }
+
+    return true;
+}
+
+// Implements TM_CCORR(_NORMED) with mask by correlating image against templ*mask^2 (and FFT sqrt norm if normed).
+static bool ocl_matchTemplateMask_CCORR(const OclMatchTemplateMaskData& data, int method)
+{
+    UMat templ_mask2 = data.templ.mul(data.mask.mul(data.mask));
+    matchTemplate(data.img, templ_mask2, data.result, cv::TM_CCORR);
+
+    if (method == cv::TM_CCORR_NORMED)
+    {
+        UMat temp_result(data.corrSize, CV_32F);
+        UMat img2 = data.img.mul(data.img);
+        UMat mask2 = data.mask.mul(data.mask);
+        double templ2_mask2_sum = norm(data.templ.mul(data.mask), NORM_L2SQR);
+        matchTemplate(img2, mask2, temp_result, cv::TM_CCORR);
+        UMat scaled_temp;
+        multiply(temp_result, templ2_mask2_sum, scaled_temp);
+        sqrt(scaled_temp, temp_result);
+        divide(data.result, temp_result, data.result);
+    }
+
+    return true;
+}
+
+// Implements TM_CCOEFF(_NORMED) using masked zero-mean templ, CCORR stages, and an optional fused normalize kernel.
+static bool ocl_matchTemplateMask_CCOEFF(const OclMatchTemplateMaskData& data, int method)
+{
+    Scalar mask_sum = sum(data.mask);
+    auto templ_mean_mx = sum(data.mask.mul(data.templ)).div(mask_sum);
+    Scalar templ_mean(templ_mean_mx(0), templ_mean_mx(1), templ_mean_mx(2), templ_mean_mx(3));
+    UMat templ_centered;
+    subtract(data.templ, templ_mean, templ_centered);
+    UMat templx_mask = data.mask.mul(data.mask.mul(templ_centered));
+    UMat img_mask_corr(data.corrSize, data.img.type());
+
+    matchTemplate(data.img, templx_mask, data.result, cv::TM_CCORR);
+    matchTemplate(data.img, data.mask, img_mask_corr, cv::TM_CCORR);
+
+    UMat temp_res;
+    multiply(img_mask_corr, sum(templx_mask).div(mask_sum), temp_res);
+    if (data.img.channels() == 1)
+    {
+        subtract(data.result, temp_res, data.result);
+    }
+    else
+    {
+        UMat temp_res_reduced;
+        reduceTemplateMatchChannels(temp_res, temp_res_reduced, data.result.rows);
+        subtract(data.result, temp_res_reduced, data.result);
+    }
+
+    if (method == cv::TM_CCOEFF_NORMED)
+    {
+        double norm_templx = norm(data.mask.mul(templ_centered), NORM_L2);
+        UMat norm_imgx(data.corrSize, CV_32F);
+        UMat img2 = data.img.mul(data.img);
+        UMat mask2 = data.mask.mul(data.mask);
+        Scalar mask2_sum = sum(mask2);
+        UMat img_mask2_corr(data.corrSize, data.img.type());
+        matchTemplate(img2, mask2, norm_imgx, cv::TM_CCORR);
+        matchTemplate(data.img, mask2, img_mask2_corr, cv::TM_CCORR);
+
+        const int cn = data.img.channels();
+        cv::Vec4f k1f(0.f, 0.f, 0.f, 0.f), k2f(0.f, 0.f, 0.f, 0.f);
+        for (int c = 0; c < cn; ++c)
+        {
+            double ms = mask_sum[c];
+            k1f[c] = (float)(ms != 0.0 ? 1.0 / ms : 0.0);
+            k2f[c] = (float)(ms != 0.0 ? mask2_sum[c] / ms : 0.0);
+        }
+
+        ocl::Kernel k("ccoeffMaskedNormedTail", ocl::imgproc::match_template_mask_fused_oclsrc,
+                      format("-D CCOEFF_CN=%d", cn));
+        if (k.empty())
+            return false;
+
+        const int mc_step_floats = (int)(img_mask_corr.step / sizeof(float));
+        const int sc_step_floats = (int)(data.result.step / sizeof(float));
+        CV_Assert((int)(img_mask2_corr.step / sizeof(float)) == mc_step_floats);
+        CV_Assert((int)(norm_imgx.step / sizeof(float)) == sc_step_floats);
+
+        k.args(ocl::KernelArg::PtrReadOnly(img_mask_corr),
+               ocl::KernelArg::PtrReadOnly(img_mask2_corr),
+               ocl::KernelArg::PtrReadOnly(norm_imgx),
+               ocl::KernelArg::PtrReadWrite(data.result),
+               data.result.cols, data.result.rows,
+               mc_step_floats, sc_step_floats,
+               k1f, k2f, (float)norm_templx);
+
+        size_t globalsize[2] = { (size_t)data.result.cols, (size_t)data.result.rows };
+        if (!k.run(2, globalsize, NULL, false))
+            return false;
+    }
+
+    return true;
+}
+
+// OpenCL masked matchTemplate: prefers naive/tiled kernels for SQDIFF/CCORR when beneficial, otherwise FFT decomposition.
+static bool ocl_matchTemplateMask(InputArray _img, InputArray _templ, OutputArray _result,
+                                  int method, InputArray _mask)
+{
+    TemplMatchPhase _ph_total("ocl_matchTemplateMask TOTAL");
+    OclMatchTemplateMaskData data;
+    {
+        TemplMatchPhase _ph("  prepare (convertTo + alloc)");
+        if (!ocl_prepareMatchTemplateMask(_img, _templ, _mask, _result, data))
+            return false;
+    }
+
+    bool can_direct = (method == cv::TM_SQDIFF || method == cv::TM_SQDIFF_NORMED ||
+                       method == cv::TM_CCORR  || method == cv::TM_CCORR_NORMED);
+
+    if (can_direct && !templMatchForceFFT())
+    {
+        bool try_naive = templMatchForceNaive() ||
+                         (!templMatchForceTiled() && useNaive(data.templ.size()));
+        if (try_naive)
+        {
+            TemplMatchPhase _ph("  matchTemplateMaskNaive_CCORR_SQDIFF");
+            bool ok = matchTemplateMaskNaive_CCORR_SQDIFF(data.img, data.templ, data.mask, _result, method);
+            if (ok) {
+                templMatchLog("  -> naive OCL kernel SUCCEEDED");
+                return true;
+            }
+            templMatchLog("  -> naive OCL kernel FAILED, falling through");
+        }
+
+        if (templMatchForceTiled())
+        {
+            TemplMatchPhase _ph("  matchTemplateMaskTiled_CCORR_SQDIFF");
+            bool ok = matchTemplateMaskTiled_CCORR_SQDIFF(data.img, data.templ, data.mask, _result, method);
+            if (ok) {
+                templMatchLog("  -> tiled OCL kernel SUCCEEDED");
+                return true;
+            }
+            templMatchLog("  -> tiled OCL kernel FAILED, falling through to FFT path");
+        }
+    }
+    else if (templMatchForceFFT())
+    {
+        templMatchLog("  -> OCV_FORCE_FFT_MASK=1 set, skipping direct/tiled OCL kernels");
+    }
+
+    switch (method)
+    {
+    case cv::TM_SQDIFF:
+    case cv::TM_SQDIFF_NORMED:
+    {
+        TemplMatchPhase _ph("  ocl_matchTemplateMask_SQDIFF (FFT path)");
+        return ocl_matchTemplateMask_SQDIFF(data, method);
+    }
+    case cv::TM_CCORR:
+    case cv::TM_CCORR_NORMED:
+    {
+        TemplMatchPhase _ph("  ocl_matchTemplateMask_CCORR (FFT path)");
+        return ocl_matchTemplateMask_CCORR(data, method);
+    }
+    case cv::TM_CCOEFF:
+    case cv::TM_CCOEFF_NORMED:
+    {
+        TemplMatchPhase _ph("  ocl_matchTemplateMask_CCOEFF (FFT path)");
+        return ocl_matchTemplateMask_CCOEFF(data, method);
+    }
+    default:
+        return false;
+    }
 }
 
 #endif
@@ -1169,6 +1704,8 @@ void cv::matchTemplate( InputArray _img, InputArray _templ, OutputArray _result,
 
     if (!_mask.empty())
     {
+        CV_OCL_RUN(_img.dims() <= 2 && _result.isUMat(),
+                   ocl_matchTemplateMask(_img, _templ, _result, method, _mask))
         cv::matchTemplateMask(_img, _templ, _result, method, _mask);
         return;
     }
