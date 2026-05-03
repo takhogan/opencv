@@ -345,6 +345,186 @@ __kernel void matchTemplate_SQDIFF_NORMED(__global const uchar * src_sqsums, int
     }
 }
 
+#elif defined MASK_TM
+
+// Per output pixel, accumulates masked TM_CCORR or TM_SQDIFF (optionally normed) over the full template in global memory.
+__kernel void matchTemplate_Masked(__global const uchar * srcptr, int src_step, int src_offset,
+                                   __global const uchar * templateptr, int template_step, int template_offset, int template_rows, int template_cols,
+                                   __global const uchar * maskptr, int mask_step, int mask_offset,
+                                   __global uchar * dst, int dst_step, int dst_offset, int dst_rows, int dst_cols,
+                                   float template_sqsum)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+
+    if (x < dst_cols && y < dst_rows)
+    {
+        float num = 0.0f;
+        float image_sqsum = 0.0f;
+
+        for (int i = 0; i < template_rows; ++i)
+        {
+            for (int j = 0; j < template_cols; ++j)
+            {
+                T src  = loadpix(srcptr      + mad24(y+i, src_step,      mad24(x+j, TSIZE, src_offset)));
+                T templ = loadpix(templateptr + mad24(i, template_step,  mad24(j, TSIZE, template_offset)));
+                T mask  = loadpix(maskptr     + mad24(i, mask_step,      mad24(j, TSIZE, mask_offset)));
+
+                WT srcw = convertToWT(src);
+                WT templw = convertToWT(templ);
+                WT maskw = convertToWT(mask);
+                WT mask2 = maskw * maskw;
+
+#ifdef MASK_CCORR
+                WT prod = srcw * templw * mask2;
+                num += convertToDT(prod);
+#else
+                WT diff = srcw - templw;
+                WT prod = diff * diff * mask2;
+                num += convertToDT(prod);
+#endif
+
+#ifdef MASK_NORMED
+                WT sq_prod = srcw * srcw * mask2;
+                image_sqsum += convertToDT(sq_prod);
+#endif
+            }
+        }
+
+        float out = num;
+#ifdef MASK_NORMED
+        float denum = sqrt(fmax(template_sqsum * image_sqsum, 1.1920929e-7f));
+#ifdef MASK_CCORR
+        out = normAcc(num, denum);
+#else
+        out = normAcc_SQDIFF(num, denum);
+#endif
+#endif
+
+        int dst_idx = mad24(y, dst_step, mad24(x, (int)sizeof(float), dst_offset));
+        *(__global float *)(dst + dst_idx) = out;
+    }
+}
+
+#elif defined MASK_TM_TILED
+
+#ifndef TILE_H
+#define TILE_H 4
+#endif
+
+#ifndef K_OUTS_X
+#define K_OUTS_X 4
+#endif
+
+// Same masked match as matchTemplate_Masked, but tiles template/mask in __local memory and computes K_OUTS_X columns per work item.
+__kernel void matchTemplate_Masked_Tiled(__global const uchar * srcptr, int src_step, int src_offset,
+                                         __global const uchar * templateptr, int template_step, int template_offset, int template_rows, int template_cols,
+                                         __global const uchar * maskptr, int mask_step, int mask_offset,
+                                         __global uchar * dst, int dst_step, int dst_offset, int dst_rows, int dst_cols,
+                                         float template_sqsum,
+                                         __local T * tpl_local,
+                                         __local T * mask_local)
+{
+    const int x0 = get_global_id(0) * K_OUTS_X;
+    const int y  = get_global_id(1);
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int lsx = get_local_size(0);
+    const int lsy = get_local_size(1);
+    const int lid = mad24(ly, lsx, lx);
+    const int lsz = lsx * lsy;
+
+    const bool y_active = (y < dst_rows);
+
+    float num[K_OUTS_X];
+    float image_sqsum[K_OUTS_X];
+    #pragma unroll
+    for (int k = 0; k < K_OUTS_X; ++k) { num[k] = 0.0f; image_sqsum[k] = 0.0f; }
+
+    for (int chunk_start = 0; chunk_start < template_rows; chunk_start += TILE_H)
+    {
+        const int rows_in_chunk = min(TILE_H, template_rows - chunk_start);
+        const int load_count    = rows_in_chunk * template_cols;
+
+        for (int p = lid; p < load_count; p += lsz)
+        {
+            int row = p / template_cols;
+            int col = p - row * template_cols;
+            tpl_local[p]  = loadpix(templateptr + mad24(chunk_start + row, template_step, mad24(col, TSIZE, template_offset)));
+            mask_local[p] = loadpix(maskptr     + mad24(chunk_start + row, mask_step,     mad24(col, TSIZE, mask_offset)));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (y_active)
+        {
+            for (int i = 0; i < rows_in_chunk; ++i)
+            {
+                const int img_row       = y + chunk_start + i;
+                const int local_row_off = i * template_cols;
+                __global const uchar * srcrow_base = srcptr + mad24(img_row, src_step, src_offset);
+
+                for (int j = 0; j < template_cols; ++j)
+                {
+                    T templ = tpl_local[local_row_off + j];
+                    T mask  = mask_local[local_row_off + j];
+
+                    WT templw = convertToWT(templ);
+                    WT maskw  = convertToWT(mask);
+                    WT mask2  = maskw * maskw;
+#ifdef MASK_CCORR
+                    WT templ_mask2 = templw * mask2;
+#endif
+
+                    #pragma unroll
+                    for (int k = 0; k < K_OUTS_X; ++k)
+                    {
+                        int xk      = x0 + k;
+                        int xk_safe = min(xk, dst_cols - 1);
+                        T src = loadpix(srcrow_base + mad24(xk_safe + j, TSIZE, 0));
+                        WT srcw = convertToWT(src);
+#ifdef MASK_CCORR
+                        WT prod = srcw * templ_mask2;
+                        num[k] += convertToDT(prod);
+#else
+                        WT diff = srcw - templw;
+                        WT prod = diff * diff * mask2;
+                        num[k] += convertToDT(prod);
+#endif
+#ifdef MASK_NORMED
+                        WT sq_prod = srcw * srcw * mask2;
+                        image_sqsum[k] += convertToDT(sq_prod);
+#endif
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (y_active)
+    {
+        #pragma unroll
+        for (int k = 0; k < K_OUTS_X; ++k)
+        {
+            int xk = x0 + k;
+            if (xk < dst_cols)
+            {
+                float out = num[k];
+#ifdef MASK_NORMED
+                float denum = sqrt(fmax(template_sqsum * image_sqsum[k], 1.1920929e-7f));
+#ifdef MASK_CCORR
+                out = normAcc(num[k], denum);
+#else
+                out = normAcc_SQDIFF(num[k], denum);
+#endif
+#endif
+                int dst_idx = mad24(y, dst_step, mad24(xk, (int)sizeof(float), dst_offset));
+                *(__global float *)(dst + dst_idx) = out;
+            }
+        }
+    }
+}
+
 #elif defined CCOEFF
 
 #if cn == 1
